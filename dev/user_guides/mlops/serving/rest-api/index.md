@@ -149,8 +149,9 @@ Refer to the official [vLLM OpenAI-compatible server documentation](https://docs
 ### LLM Gateway { #rest-api-llm-gateway }
 
 On a cluster where the [LLM Gateway][llm-gateway] is enabled, all the vLLM deployments of a project are also served by one OpenAI-compatible endpoint, `<inference endpoint>/v1/<project>/v1/`.
-The `model` of each request is the name of the deployment it goes to.
+The `model` of each request is the name of the deployment it goes to, or `default` for the project's default model.
 Every deployment also stays on its own path.
+Jobs, notebooks, apps and deployments of the project get the URL, the model and a key in environment variables, see [LLMs in workloads][llm-workloads].
 
 The LLM Gateway also serves the Anthropic Messages API, with the base URL `<inference endpoint>/v1/<project>/v1/anthropic` that `ms.get_anthropic_url()` returns.
 A vLLM deployment serves it on its own path too, with the base URL `<inference endpoint>/v1/<project>/<deployment>`, verified from vLLM v0.28.0.
@@ -158,7 +159,7 @@ Requests go to `<base URL>/v1/messages`, and Claude Code takes the base URL as `
 
 !!! info "Deployments the LLM Gateway does not serve"
 
-    - A deployment in Knative mode.
+    - A deployment in Knative mode, until it is [converted to Standard mode][knative-mode-deprecated].
     - A deployment that scales to zero when idle (a minimum of 0 instances), or that autoscales on concurrency or requests per second.
     - Every deployment of a project with a started deployment named `v1`.
 
