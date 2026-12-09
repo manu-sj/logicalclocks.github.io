@@ -16823,6 +16823,132 @@ If similarity search is not required, using online store is recommended for low 
 
 Create a new index per feature group to optimize retrieval performance.
 
+### Tune the Index for Recall, Memory and Scale
+
+The vector database builds an HNSW graph for each embedding feature.
+The defaults suit most indexes up to a few million vectors, so change them only for a measured problem: low recall, slow searches, or an index that does not fit in memory.
+These options are fixed once the feature group is created, because the vector database builds the graph when it indexes each row.
+
+!!! note "Requires Hopsworks 5.3"
+    The index options below, including `data_type`, need a Hopsworks 5.3 backend.
+    Against an older backend, creating the feature group fails before anything is created, rather than building an index with the defaults that could not be changed afterwards.
+
+```aidl
+embedding_index = embedding.EmbeddingIndex(index_name="news_index", num_shards=3)
+embedding_index.add_embedding(
+    "news_description",
+    1024,
+    m=32,                 # links per vector: higher recall, more memory, slower ingestion
+    ef_construction=256,  # graph quality: slower ingestion
+    ef_search=200,        # candidates per search, unless the search passes its own
+    compression_level="2x",  # vectors kept as 16-bit floats: half the vector storage
+)
+```
+
+| Option | Use it when | Cost |
+| --- | --- | --- |
+| `m` | Recall is low, especially for embeddings of more than about 512 dimensions | More memory, slower ingestion and slower searches |
+| `ef_construction` | Recall stays low even with a higher `ef_search` | Slower ingestion |
+| `ef_search` | Most searches need more recall than the default of 100 | Slower searches |
+| `engine="lucene"` | Small indexes, or searches whose filter leaves few rows | Fewer compression levels, and `ef_search` only per search |
+| `compression_level="2x"` | The index uses too much memory | Halves the memory of the vectors, not of the graph's links; no recall loss on the workload measured below |
+| `mode="on_disk"` | The index does not fit in memory: vectors are compressed 32 times in memory and rescored from disk | Slightly lower recall, which a higher `ef_search` per search recovers |
+| `data_type="byte"` or `"binary"` | The model's embeddings are already quantized to integers or bits | Integer arrays only; no `mode` or `compression_level` |
+| `num_shards`, `num_replicas` | An index of its own, with `index_name`, holding tens of millions of vectors | More vector database resources |
+
+As a guide, on 250,000 768-dimensional embeddings with OpenSearch 3.8, the defaults found 99.5% of the true 10 nearest neighbors.
+`mode="on_disk"` found 98% at the default `ef_search` and 99% with `ef_search=200`, with searches faster than in memory, and the vector database used 1.3 GB less memory.
+`m=32, ef_construction=256` found 99.9%, with up to 40% slower ingestion and 30 to 50% slower searches.
+`compression_level="2x"` found the same 99.5% and cut the index's k-NN memory from 769 MB to 402 MB.
+That is nearly half only because the 768-dimensional vectors take most of that memory: the links between them stay as large, so with fewer dimensions or a higher `m` the saving is smaller.
+Measure on your own embeddings before you change a default, with an exact search as the reference, as shown below.
+
+Shards and replicas cannot be set on the project's default index, which every feature group without an `index_name` shares.
+Which compression levels an engine takes depends on the vector database version, and a feature group with a combination it refuses is not created.
+
+#### Byte and Binary Embeddings
+
+Embeddings a model already quantized are stored as integers instead of floats, with `data_type`:
+
+```aidl
+quantized_index = embedding.EmbeddingIndex()
+
+# int8 embeddings: integers from -128 to 127, a quarter of the memory of floats
+quantized_index.add_embedding("news_int8", 1024, data_type="byte")
+
+# 256-bit binary codes, packed 8 bits to each of 32 integers, compared by the number of differing bits
+quantized_index.add_embedding(
+    "news_code",
+    256,
+    similarity_function_type=embedding.SimilarityFunctionType.HAMMING,
+    data_type="binary",
+)
+
+news_quantized_fg = fs.get_or_create_feature_group(
+    name="news_quantized_fg",
+    embedding_index=quantized_index,
+    primary_key=["news_id"],
+    version=1,
+    online_enabled=True,
+)
+# news_id, news_int8 (1024 integers per row) and news_code (32 integers per row)
+news_quantized_fg.insert(quantized_df)
+
+news_quantized_fg.find_neighbors(query_int8, col="news_int8", k=10)
+news_quantized_fg.find_neighbors(query_code, col="news_code", k=10)
+```
+
+The feature of a `byte` or `binary` embedding is an array of integers from -128 to 127, and so is the vector `find_neighbors` searches with.
+A `binary` embedding's `dimension` is its number of bits, a multiple of 8, so its arrays hold `dimension / 8` integers; it needs the `HAMMING` similarity function, and the score `find_neighbors` returns for it is the number of differing bits.
+Neither type takes `mode` or `compression_level`, a `byte` embedding under `COSINE` needs `engine="lucene"`, and OpenSearch runs no `max_distance` or `min_score` search on a `binary` embedding unless `exact=True`.
+On OpenSearch 2.19, an approximate `max_distance` or `min_score` search of a `byte` embedding fails with a server error; OpenSearch 3, which Hopsworks 5.3 ships, runs it.
+On 2.19, bound an exact search instead:
+
+```aidl
+news_quantized_fg.find_neighbors(query_int8, col="news_int8", k=100, exact=True, max_distance=50)
+```
+
+### Tune Each Search
+
+[`find_neighbors`][hsfs.feature_group.FeatureGroup.find_neighbors] on a feature group or a feature view takes options for a single search:
+
+```aidl
+query_embedding = model.encode(news_description)
+
+# More recall for this search, at more latency
+news_fg.find_neighbors(query_embedding, k=10, ef_search=400)
+
+# Every row within a distance, or above a score, at most k of them: an exact search finds them all
+news_fg.find_neighbors(query_embedding, k=100, exact=True, max_distance=0.3)
+news_fg.find_neighbors(query_embedding, k=100, exact=True, min_score=0.8)
+
+# Faster, on news_fg's index of uncompressed vectors: the approximate search can miss some of those rows
+news_fg.find_neighbors(query_embedding, k=100, max_distance=0.3)
+
+# Rescore 3 times k candidates of a compressed embedding feature
+news_fg.find_neighbors(query_embedding, k=10, oversample_factor=3.0)
+
+# The true nearest rows: scores every row that passes the filter
+news_fg.find_neighbors(query_embedding, k=10, exact=True, filter=news_fg.newstype == "sports")
+
+# The share of the true nearest rows that the approximate search finds, over the same rows, by primary key
+key = [feature.name for feature in news_fg.features].index("news_id")
+sports = news_fg.newstype == "sports"
+exact = {row[key] for _, row in news_fg.find_neighbors(query_embedding, k=10, filter=sports, exact=True)}
+approximate = {row[key] for _, row in news_fg.find_neighbors(query_embedding, k=10, filter=sports)}
+recall = len(approximate & exact) / len(exact) if exact else None  # None: no row to find
+```
+
+`max_distance` is the vector database's distance: the squared L2 distance for `L2`, one minus the cosine similarity for `COSINE`, and the negated dot product for `DOT_PRODUCT`.
+`rescore` and `oversample_factor` apply to the `k` nearest, so they cannot be combined with `max_distance` or `min_score`.
+The vector database runs an approximate `max_distance` or `min_score` search only on vectors compressed at most `2x`, so on an `on_disk` feature or one with a higher `compression_level`, bound an exact search instead.
+Keep rescoring on for `on_disk` features: without it, about 70% of the true nearest neighbors are found.
+The score `find_neighbors` returns is `1 / score - 1` of the vector database's score, so smaller is nearer; a row opposite to the query under `COSINE` scores `inf`.
+An exact search returns the true nearest neighbors, so comparing its results with those of the approximate search measures recall.
+It needs every shard of the index, and raises an error rather than answer from part of it.
+It is also the faster search when the filter leaves only a few thousand rows.
+Raise `ef_search` first when recall is low, and recreate the feature group with a higher `m` or `ef_construction` only if that is not enough.
+
 ## Next steps
 
 Explore the [news search example](https://github.com/logicalclocks/hopsworks-tutorials/blob/master/api_examples/vector_similarity_search/1_feature_group_embeddings_api.ipynb), demonstrating how to use Hopsworks for implementing a news search application using natural language in the application.
@@ -23784,6 +23910,20 @@ The session comes with tooling preinstalled:
 - Right-click opens a menu to split the terminal horizontally or vertically (tmux).
 - Selecting text with the left mouse button copies it to your clipboard.
 
+### Paste an image { #terminal-paste-image }
+
+A coding agent in the terminal runs in the terminal pod, so it cannot read an image from your computer's clipboard.
+Paste the image into the terminal instead, with the paste shortcut of your browser, or drop image files on it.
+The image is uploaded to `.terminal-pastes` in your user home directory, and its path is inserted at the cursor of the pane you pasted in, where `claude` and the other coding agents attach it to the prompt.
+**Paste from clipboard** in the terminal menu takes an image too.
+
+- PNG, JPEG, GIF and WebP images of up to 10 MB are accepted.
+- A paste that carries text, such as cells copied from a spreadsheet, is pasted as text.
+- What you type while a large image uploads is sent to the terminal after the image's path.
+- If the image cannot be pasted, what you typed stays at the prompt and is not submitted.
+- Pasted images are private to you, and are removed after 7 days.
+- A terminal started before this feature was installed asks you to restart it.
+
 ## GitHub Copilot { #terminal-github-copilot }
 
 Run `github-login` once in a project's Terminal to log the GitHub CLI in to your cluster's GitHub host, github.com or your organization's GitHub Enterprise Cloud tenant (`<tenant>.ghe.com`).
@@ -25542,7 +25682,25 @@ A scheduled run represents a *time slice of data to process*, not the wall-clock
 
 ### Legacy `-start_time` argument
 
-For backwards compatibility the scheduler also appends `-start_time <logical date>` to the job arguments (or `-p start_time <logical date>` for Papermill notebooks). New code should prefer the `HOPS_*` environment variables: they're present on every job type and don't require parsing CLI args.
+The `-start_time` argument is deprecated and is not passed by default.
+Read the window from the `HOPS_*` environment variables instead.
+
+A cluster administrator can turn the argument back on for jobs that still parse it, by setting the cluster configuration variable `job_start_time_argument_enabled` to `true`.
+Set it in the Helm values (`hopsworks.variables.job_start_time_argument_enabled: true`) and run `helm upgrade`, because the chart writes the variable on every upgrade and a value changed from the UI is overwritten by the next one.
+The backend applies the new value within ten minutes.
+
+With the variable set to `true`:
+
+- A scheduled run gets `-start_time <fire time>` appended to its arguments, or `-p start_time <fire time>` for a Python notebook, which takes its parameters through Papermill.
+  The fire time is the end of the run's interval (`HOPS_END_TIME` without an offset), not its start.
+- A run started by hand on a job with an enabled schedule gets the argument with the end of the last completed interval.
+- A run started by hand on a job with a saved backfill window gets the argument with the end of that window.
+- A run started with an explicit time window does not get the argument.
+- A scheduled run of an agent job never gets the argument, because its arguments are the prompt.
+
+!!! warning "Ray jobs"
+    A Ray job does not get the `HOPS_*` environment variables, so the argument is the only way a scheduled Ray job learns its interval.
+    Set `job_start_time_argument_enabled` to `true` on a cluster that schedules Ray jobs.
 
 ## UI
 
@@ -38153,6 +38311,7 @@ A trace is typically two rows: its root span, and the rest of its spans as JSON;
 The feature group has a time to live, 36 hours by default, counted from the start of each trace, so the deployment page shows the requests traced in that window.
 Expired traces disappear from reads at once and RonDB deletes them in the background.
 To keep a project's traces longer or shorter, change the feature group's time to live with [`enable_ttl`][hsfs.feature_group.FeatureGroup.enable_ttl].
+The feature group list shows `serving_traces` only with **show logs/traces** on, and its name is reserved, see [Agent Data][agent-data].
 
 The rows are in the online feature store's disk tablespace, which feature groups with disk columns share; the start time and the keys stay in memory, as the time to live requires.
 Each deployment's `duration_days` bounds how long it records traces; these cluster settings bound what model and feature view deployments store:
@@ -40688,6 +40847,132 @@ If similarity search is not required, using online store is recommended for low 
 
 Create a new index per feature group to optimize retrieval performance.
 
+### Tune the Index for Recall, Memory and Scale
+
+The vector database builds an HNSW graph for each embedding feature.
+The defaults suit most indexes up to a few million vectors, so change them only for a measured problem: low recall, slow searches, or an index that does not fit in memory.
+These options are fixed once the feature group is created, because the vector database builds the graph when it indexes each row.
+
+!!! note "Requires Hopsworks 5.3"
+    The index options below, including `data_type`, need a Hopsworks 5.3 backend.
+    Against an older backend, creating the feature group fails before anything is created, rather than building an index with the defaults that could not be changed afterwards.
+
+```aidl
+embedding_index = embedding.EmbeddingIndex(index_name="news_index", num_shards=3)
+embedding_index.add_embedding(
+    "news_description",
+    1024,
+    m=32,                 # links per vector: higher recall, more memory, slower ingestion
+    ef_construction=256,  # graph quality: slower ingestion
+    ef_search=200,        # candidates per search, unless the search passes its own
+    compression_level="2x",  # vectors kept as 16-bit floats: half the vector storage
+)
+```
+
+| Option | Use it when | Cost |
+| --- | --- | --- |
+| `m` | Recall is low, especially for embeddings of more than about 512 dimensions | More memory, slower ingestion and slower searches |
+| `ef_construction` | Recall stays low even with a higher `ef_search` | Slower ingestion |
+| `ef_search` | Most searches need more recall than the default of 100 | Slower searches |
+| `engine="lucene"` | Small indexes, or searches whose filter leaves few rows | Fewer compression levels, and `ef_search` only per search |
+| `compression_level="2x"` | The index uses too much memory | Halves the memory of the vectors, not of the graph's links; no recall loss on the workload measured below |
+| `mode="on_disk"` | The index does not fit in memory: vectors are compressed 32 times in memory and rescored from disk | Slightly lower recall, which a higher `ef_search` per search recovers |
+| `data_type="byte"` or `"binary"` | The model's embeddings are already quantized to integers or bits | Integer arrays only; no `mode` or `compression_level` |
+| `num_shards`, `num_replicas` | An index of its own, with `index_name`, holding tens of millions of vectors | More vector database resources |
+
+As a guide, on 250,000 768-dimensional embeddings with OpenSearch 3.8, the defaults found 99.5% of the true 10 nearest neighbors.
+`mode="on_disk"` found 98% at the default `ef_search` and 99% with `ef_search=200`, with searches faster than in memory, and the vector database used 1.3 GB less memory.
+`m=32, ef_construction=256` found 99.9%, with up to 40% slower ingestion and 30 to 50% slower searches.
+`compression_level="2x"` found the same 99.5% and cut the index's k-NN memory from 769 MB to 402 MB.
+That is nearly half only because the 768-dimensional vectors take most of that memory: the links between them stay as large, so with fewer dimensions or a higher `m` the saving is smaller.
+Measure on your own embeddings before you change a default, with an exact search as the reference, as shown below.
+
+Shards and replicas cannot be set on the project's default index, which every feature group without an `index_name` shares.
+Which compression levels an engine takes depends on the vector database version, and a feature group with a combination it refuses is not created.
+
+#### Byte and Binary Embeddings
+
+Embeddings a model already quantized are stored as integers instead of floats, with `data_type`:
+
+```aidl
+quantized_index = embedding.EmbeddingIndex()
+
+# int8 embeddings: integers from -128 to 127, a quarter of the memory of floats
+quantized_index.add_embedding("news_int8", 1024, data_type="byte")
+
+# 256-bit binary codes, packed 8 bits to each of 32 integers, compared by the number of differing bits
+quantized_index.add_embedding(
+    "news_code",
+    256,
+    similarity_function_type=embedding.SimilarityFunctionType.HAMMING,
+    data_type="binary",
+)
+
+news_quantized_fg = fs.get_or_create_feature_group(
+    name="news_quantized_fg",
+    embedding_index=quantized_index,
+    primary_key=["news_id"],
+    version=1,
+    online_enabled=True,
+)
+# news_id, news_int8 (1024 integers per row) and news_code (32 integers per row)
+news_quantized_fg.insert(quantized_df)
+
+news_quantized_fg.find_neighbors(query_int8, col="news_int8", k=10)
+news_quantized_fg.find_neighbors(query_code, col="news_code", k=10)
+```
+
+The feature of a `byte` or `binary` embedding is an array of integers from -128 to 127, and so is the vector `find_neighbors` searches with.
+A `binary` embedding's `dimension` is its number of bits, a multiple of 8, so its arrays hold `dimension / 8` integers; it needs the `HAMMING` similarity function, and the score `find_neighbors` returns for it is the number of differing bits.
+Neither type takes `mode` or `compression_level`, a `byte` embedding under `COSINE` needs `engine="lucene"`, and OpenSearch runs no `max_distance` or `min_score` search on a `binary` embedding unless `exact=True`.
+On OpenSearch 2.19, an approximate `max_distance` or `min_score` search of a `byte` embedding fails with a server error; OpenSearch 3, which Hopsworks 5.3 ships, runs it.
+On 2.19, bound an exact search instead:
+
+```aidl
+news_quantized_fg.find_neighbors(query_int8, col="news_int8", k=100, exact=True, max_distance=50)
+```
+
+### Tune Each Search
+
+[`find_neighbors`][hsfs.feature_group.FeatureGroup.find_neighbors] on a feature group or a feature view takes options for a single search:
+
+```aidl
+query_embedding = model.encode(news_description)
+
+# More recall for this search, at more latency
+news_fg.find_neighbors(query_embedding, k=10, ef_search=400)
+
+# Every row within a distance, or above a score, at most k of them: an exact search finds them all
+news_fg.find_neighbors(query_embedding, k=100, exact=True, max_distance=0.3)
+news_fg.find_neighbors(query_embedding, k=100, exact=True, min_score=0.8)
+
+# Faster, on news_fg's index of uncompressed vectors: the approximate search can miss some of those rows
+news_fg.find_neighbors(query_embedding, k=100, max_distance=0.3)
+
+# Rescore 3 times k candidates of a compressed embedding feature
+news_fg.find_neighbors(query_embedding, k=10, oversample_factor=3.0)
+
+# The true nearest rows: scores every row that passes the filter
+news_fg.find_neighbors(query_embedding, k=10, exact=True, filter=news_fg.newstype == "sports")
+
+# The share of the true nearest rows that the approximate search finds, over the same rows, by primary key
+key = [feature.name for feature in news_fg.features].index("news_id")
+sports = news_fg.newstype == "sports"
+exact = {row[key] for _, row in news_fg.find_neighbors(query_embedding, k=10, filter=sports, exact=True)}
+approximate = {row[key] for _, row in news_fg.find_neighbors(query_embedding, k=10, filter=sports)}
+recall = len(approximate & exact) / len(exact) if exact else None  # None: no row to find
+```
+
+`max_distance` is the vector database's distance: the squared L2 distance for `L2`, one minus the cosine similarity for `COSINE`, and the negated dot product for `DOT_PRODUCT`.
+`rescore` and `oversample_factor` apply to the `k` nearest, so they cannot be combined with `max_distance` or `min_score`.
+The vector database runs an approximate `max_distance` or `min_score` search only on vectors compressed at most `2x`, so on an `on_disk` feature or one with a higher `compression_level`, bound an exact search instead.
+Keep rescoring on for `on_disk` features: without it, about 70% of the true nearest neighbors are found.
+The score `find_neighbors` returns is `1 / score - 1` of the vector database's score, so smaller is nearer; a row opposite to the query under `COSINE` scores `inf`.
+An exact search returns the true nearest neighbors, so comparing its results with those of the approximate search measures recall.
+It needs every shard of the index, and raises an error rather than answer from part of it.
+It is also the faster search when the filter leaves only a few thousand rows.
+Raise `ef_search` first when recall is low, and recreate the feature group with a higher `m` or `ef_construction` only if that is not enough.
+
 ## Next steps
 
 Explore the [news search example](https://github.com/logicalclocks/hopsworks-tutorials/blob/master/api_examples/vector_similarity_search/1_feature_group_embeddings_api.ipynb), demonstrating how to use Hopsworks for implementing a news search application using natural language in the application.
@@ -41040,6 +41325,7 @@ This section serves to provide guides and examples for the common usage of agent
 - [Evaluation][evaluating-an-agent]: Suites of tasks graded by checks, the runs that execute them, and the gate a release reads.
 - [Monitoring][monitoring-live-traffic]: Grading the traffic an agent actually served, on a schedule.
 - [Failure Analysis][from-feedback-to-a-regression-suite]: Turning feedback into regression tasks, with a reviewer deciding and a model drafting.
+- [Agent Data][agent-data]: The feature groups that hold an agent's traces, memory and evaluation results, the names reserved for them, and what deleting an agent deletes.
 - [Coding Agents][coding-agents]: Coding agents such as Claude Code and Codex running on an LLM deployed in your project, from the Terminal or your own machine.
 
 ================================================================================
@@ -41429,6 +41715,8 @@ hops agent delete support_agent --yes
 ```
 
 Run `hops agent list` first to confirm that authentication and serving are reachable.
+
+Deleting an agent deletes its traces, memory, feedback and evaluation results with it, see [what deleting an agent deletes][what-deleting-an-agent-deletes].
 
 ### Framework and chat contract
 
@@ -42027,6 +42315,8 @@ The first traced deployment in a project creates four feature groups in its feat
 - `otel_events`, span events;
 - `otel_event_attributes`, event attributes as key-value pairs.
 
+Hopsworks keeps these apart from the project's own feature groups, and deletes an agent's traces when the agent is deleted, see [Agent Data][agent-data].
+
 `otel_tracing_storage` chooses where traces are written:
 
 - `online`, the default, writes them to the online store, where the UI reads them;
@@ -42093,10 +42383,6 @@ for trace in agent.traces(search="customer-7", search_field="subject", limit=20)
 ================================================================================
 # A2A
 Source: https://docs.hopsworks.ai/latest/user_guides/agents/a2a/
-
----
-description: How an agent deployment speaks A2A, the Agent2Agent protocol, so other agents and A2A clients can discover it and delegate work to it: the Agent Card, messages and tasks, streaming, artifacts, questions for a person, where tasks are kept, who may see them, push notifications, the signed card, the agent's own hostname, the public card, gRPC, the agent directory, and calling one from Python.
----
 
 # A2A on Hopsworks
 
@@ -43338,6 +43624,8 @@ That model is recorded in the feature group's description, and by default `memor
 For any other model, pass `embedder=`, a callable from text to a vector; when it carries a `model_id` that differs from the recorded one, the search is refused rather than answered with unrelated neighbours.
 An agent without semantic search has no memory feature group, and the search returns nothing; it never creates one.
 
+Deleting the agent deletes its memory and drops its embedding feature group, see [Agent Data][agent-data].
+
 ### Where the access boundary is
 
 The boundary is **the project's agents**.
@@ -44458,6 +44746,134 @@ An analysis whose mistakes disappear cannot be measured.
     - <code class="doc-symbol doc-symbol-method"></code> [`Project.get_agent_serving`][hopsworks_common.project.Project.get_agent_serving]
 
     <a class="hops-api-cta" href="../../../../python-api/hopsworks/">Browse the full Python API :material-arrow-right:</a>
+
+================================================================================
+# Agent Data
+Source: https://docs.hopsworks.ai/latest/user_guides/agents/data/
+
+# Agent Data
+
+## Introduction
+
+An agent deployment's traces, memory, feedback and evaluation results are rows in feature groups that Hopsworks creates in the project's feature store.
+Hopsworks keeps them apart from the project's own feature groups: they are listed as logs and traces, they are left out of the feature store's metrics, their names are reserved, and a deleted agent's rows are deleted from them.
+
+## The feature groups Hopsworks creates
+
+Each one is created the first time a deployment of the project needs it, and is shared by every deployment of the project.
+A row carries the id of the deployment it belongs to, or of the evaluation run it belongs to.
+
+| Feature groups | Hold | Written when |
+| --- | --- | --- |
+| `otel_spans`, `otel_span_attributes`, `otel_events`, `otel_event_attributes` | Traces | A deployment has tracing on, see [Agent Deployments][how-to-run-an-agent-deployment] |
+| `otel_trace_metrics`, `otel_llm_metrics`, `otel_tool_metrics` | The windows the dashboards plot | A deployment has tracing on |
+| `agent_memory_messages`, `agent_memory_conversations`, `agent_memory_facts`, `agent_conversation_subjects` | Conversations, summaries, facts, and who a conversation belongs to | An agent has memory on, see [Agent Memory][agent-memory] |
+| `agent_memory_<deployment id>` | The embeddings of one agent's messages | That agent has semantic search on |
+| `agent_trace_feedback`, `agent_feedback_triage`, `agent_feedback_clusters`, `agent_trace_features` | Feedback on traces and what the review made of it | Feedback is given or reviewed |
+| `agent_eval_trials`, `agent_eval_evaluator_results`, `agent_eval_run_metrics` | The results of evaluation runs | A suite or a monitor runs |
+| `serving_traces` | Sampled request traces of model and feature view deployments | A model or feature view deployment has transformation tracing on, see [Transformation Tracing][how-to-trace-feature-view-transformations-in-a-deployment] |
+
+`agent_memory_<deployment id>` is the only one that belongs to a single deployment: the agent creates it itself on its first write.
+`serving_traces` is not agent data: no agent writes it, and its rows expire on their own and are deleted with their deployment.
+It is listed here because it is hidden, reserved and left out of the metrics like the rest.
+
+## In the feature group list
+
+The feature group list hides these feature groups, together with the logging feature groups of feature views.
+Turn on **show logs/traces** above the list to see them.
+The choice is kept per browser.
+
+When a project has nothing but these feature groups, the list says so and offers a **Show logs/traces** button, so an empty list is not mistaken for an empty feature store.
+
+Through the REST API, a feature group in the list carries `platformManaged: true` when it is one of these.
+The Python API returns them like any other feature group:
+
+```python
+import hopsworks
+
+
+project = hopsworks.login()
+fs = project.get_feature_store()
+
+spans = fs.get_feature_group("otel_spans", version=1)
+rows = spans.select(["trace_id", "deployment_id"]).read(online=True)
+```
+
+Read them, and leave the writing to Hopsworks: the agent pages and the cleanup below both assume the rows are the ones the platform wrote.
+
+## In the feature store metrics
+
+The feature store metrics describe the features a project engineered, so these feature groups are not counted in them.
+They add nothing to the number of feature groups, the number of features, the adoption rate, the feature usage, or the online and offline sizes.
+
+After an upgrade to a version with this behaviour, a project that had tracing or agents shows lower numbers than before.
+Nothing was removed: the difference is what these feature groups contributed.
+The offline size is the exception: it keeps what these feature groups added before the upgrade, and leaves out only what they add after it.
+
+## Reserved names
+
+Hopsworks finds these feature groups by name and treats what it finds as its own, so you cannot create a feature group under one of the names in the table above.
+The request is refused with a `400` whose message says the name is reserved, whatever the version, and so is a files ingestion that would create one.
+
+`agent_memory_<number>` is accepted only when the number is the id of an agent deployed in the project, because that is the request the agent itself makes.
+
+A name that only resembles one, such as `otel_spans_archive` or `my_agent_memory`, is yours to use.
+
+A feature group you created under one of these names before they were reserved keeps working, but Hopsworks now treats it as its own: it is hidden in the list, left out of the metrics, rows whose `deployment_id` is a deleted agent's are deleted from it, and you cannot create a new version of it.
+Copy your data into a feature group of another name before you delete an agent.
+
+## What deleting an agent deletes
+
+Deleting an agent deployment deletes its data with it.
+A deployment id is never used again, so rows left behind would belong to nothing and could not be reached from any agent page.
+
+| Deleted | From |
+| --- | --- |
+| Its traces and their metric windows | The `otel_` feature groups |
+| Its conversations, summaries, facts and pending questions | The memory feature groups, and the table of pending questions next to them |
+| Its embeddings | `agent_memory_<deployment id>`, which is dropped |
+| Feedback on its traces, and the review of that feedback | The feedback feature groups |
+| Its evaluation runs, their results and the files their trials returned | The evaluation feature groups and the project's files |
+| Its chat app | See [Share an agent through a chat app][share-an-agent-through-a-chat-app] |
+
+Every other deployment's rows stay where they are.
+
+Export what you want to keep before you delete the agent.
+Stopping an agent deletes nothing.
+
+### When it is deleted
+
+The delete does not happen in one step, because an agent finishing a turn still writes on its way out.
+
+1. The delete request removes the deployment, and starts on its memory.
+2. Once the deployment's replicas have terminated, usually within a few minutes, its rows are deleted from the online feature store.
+   From then on the agent's data is gone from the UI and from online reads.
+3. At the first nightly run at least a day after the delete, its rows are deleted from the offline feature store.
+   The wait is there so that rows still on their way to the offline store have arrived when the offline copy is cleaned.
+
+Hopsworks checks every night for anything a step left behind, for example after a restart, and finishes it.
+
+!!! note "Rows that arrive offline late"
+    A row that reaches the offline feature store after that run is not removed.
+    This can only happen when offline materialization is more than a day behind.
+
+### The offline cleanup job
+
+The offline rows are deleted by a job named `agent_offline_cleanup`, which Hopsworks creates in the project and runs as the project's owner.
+It appears in the project's job list with its executions and logs, and its log names how many rows it deleted for each deployment from each feature group.
+
+- Leave the job as it is.
+  Hopsworks writes its configuration again each time it starts it, and does not run a job of that name whose script it did not write.
+- Do not create a job of your own named `agent_offline_cleanup`, and rename one the project already has.
+  Hopsworks will neither overwrite nor run it, and each night it is in the way counts as one of the five tries below.
+- A run that fails or cannot start is tried again on the following nights, five times in all.
+  After that the offline rows stay until a cluster administrator has the cleanup tried again, so look at the job's log when an execution fails.
+
+### Agents deleted before an upgrade
+
+Earlier versions kept an agent's traces, feedback and evaluation results when the agent was deleted.
+After an upgrade, Hopsworks looks through each project once for rows of deployments that no longer exist and deletes them the same way.
+Hopsworks searches about 20 projects a night, so a cluster with 200 projects takes about ten nights, and what it finds is deleted on the nights after.
 
 ================================================================================
 # Coding Agents
@@ -47479,6 +47895,7 @@ See [Cluster Configuration][cluster-configuration] for how to view and change th
 | `ingestion_job_memory` | Integer | `2048` | Settings.java |
 | `int_service_api_key` | String | *(empty string)* | Settings.java |
 | `job_name_validation_regex` | String | `^[a-zA-Z0-9_\\-]+$` | Settings.java |
+| `job_start_time_argument_enabled` | Boolean | `false` | Settings.java |
 | `jupyter_allow_no_limit_shutdown` | Boolean | `true` | Settings.java |
 | `jupyter_dir` | String | `/srv/hops/jupyter` | Settings.java |
 | `jupyter_group` | String | `jupyter` | Settings.java |
@@ -50673,6 +51090,7 @@ olk:
 - The topic and the user belong to one project, `fraud`, which writes to the satellite's Kafka through them.
   Because of a security fix, each project on the satellite needs Kafka topics of its own and a Kafka user that can use only those topics, each listed by name as in the example, as described in [OnlineFS drops records that arrive on another topic][upgrade-onlinefs-topics].
   Add a topic and a user for each project when it is connected, and an entry in the user's `acls` for each further topic the project gets.
+  Add them to `kafka.topics` and `kafka.users` in this file: Helm replaces a list from an earlier values file with the one of a later file instead of merging them, so a later file that lists only the new project's topic and user removes the others from the satellite.
 - OnlineFS reads from the satellite's own Kafka and writes to the satellite's own RonDB.
 - The example has no vector database, so feature groups with embeddings in the satellite's projects get no online data, on the satellite or on central, and similarity search on them finds nothing.
   For them, set `global._hopsworks.opensearch.enabled` and `onlinefs.deployment.vectordb.enabled` to `true`, which runs an OpenSearch in the satellite and lets OnlineFS write the embeddings to it.
@@ -50759,16 +51177,21 @@ Because of a security fix, an administrator creates, updates and deletes `online
 
 The steps below connect the project `fraud` to the satellite `sat1` in the namespace `onlinefs-sat1`, with the topic `fraud_onlinefs` and the Kafka user `fraud` that the satellite's values declare, as in [Satellite clusters][satellite-clusters-values].
 Add the topic and the user to the satellite's values and upgrade the satellite before you start.
-Run the steps from a machine with `kubectl` access to the satellite's namespace, with the API key of an administrator that has the `PROJECT`, `FEATURESTORE` and `DATASET_CREATE` scopes:
+Run the steps from a machine with `kubectl` access to the satellite's namespace, with the API key of an administrator that has the `PROJECT`, `FEATURESTORE` and `DATASET_CREATE` scopes, created as in [How To Create An API Key][how-to-create-an-api-key]:
 
 ```bash
 HOPSWORKS=https://hopsworks.example.com/hopsworks-api/api
 AUTH="Authorization: ApiKey <api key>"
 SAT_NS=onlinefs-sat1
+KAFKA_CLUSTER=sat1
 PROJECT=fraud
+TOPIC=fraud_onlinefs
+KAFKA_USER=fraud
 ```
 
+`KAFKA_CLUSTER` is `kafka.cluster.name` in the satellite's values, and `TOPIC` and `KAFKA_USER` are the project's topic and Kafka user there.
 The responses of the requests that create a data source repeat its credentials, so the commands below discard them.
+With `-sSf`, `curl` still prints the error of a request that fails and exits with a non-zero status.
 
 ## Database and account { #satellite-projects-database }
 
@@ -50807,17 +51230,19 @@ It lists the project's database, `mysql`, `onlinefs` and the server's own schema
 
 ## Project { #satellite-projects-project }
 
-Create the project with the topic from the satellite's values as its online topic:
+Create the project with the topic from the satellite's values as its online topic.
+The request names no services, so the project gets the same ones as a project created in the UI:
 
 ```bash
-curl -sf -X POST "$HOPSWORKS/project" -H "$AUTH" -H "Content-Type: application/json" \
-  -d "{\"projectName\": \"$PROJECT\", \"services\": [\"FEATURESTORE\"], \"featureStoreTopic\": \"fraud_onlinefs\"}"
-PROJECT_ID=$(curl -sf "$HOPSWORKS/project/getProjectInfo/$PROJECT" -H "$AUTH" | jq .projectId)
-FS_ID=$(curl -sf "$HOPSWORKS/project/$PROJECT_ID/featurestores" -H "$AUTH" \
+curl -sSf -X POST "$HOPSWORKS/project" -H "$AUTH" -H "Content-Type: application/json" \
+  -d "{\"projectName\": \"$PROJECT\", \"featureStoreTopic\": \"$TOPIC\"}"
+PROJECT_ID=$(curl -sSf "$HOPSWORKS/project/getProjectInfo/$PROJECT" -H "$AUTH" | jq .projectId)
+FS_ID=$(curl -sSf "$HOPSWORKS/project/$PROJECT_ID/featurestores" -H "$AUTH" \
   | jq --arg name "${PROJECT}_featurestore" '.[] | select(.featurestoreName == $name) | .featurestoreId')
 ```
 
 The feature store can take a few seconds to appear after the project is created; repeat the last command until `FS_ID` is set.
+Go on only once `PROJECT_ID` and `FS_ID` are both set, because the requests below put them in their paths.
 
 ## `onlinefs_connector` { #satellite-projects-onlinefs }
 
@@ -50825,7 +51250,7 @@ The data source holds two connections to the project's database: the satellite's
 
 ```bash
 SAT_DB="$SAT_NS.svc.cluster.local:3306/$PROJECT?useSSL=false&allowPublicKeyRetrieval=true"
-curl -sf -o /dev/null -X POST "$HOPSWORKS/project/$PROJECT_ID/featurestores/$FS_ID/storageconnectors" \
+curl -sSf -o /dev/null -X POST "$HOPSWORKS/project/$PROJECT_ID/featurestores/$FS_ID/storageconnectors" \
   -H "$AUTH" -H "Content-Type: application/json" -d @- <<EOF
 {
   "name": "onlinefs_connector",
@@ -50846,13 +51271,13 @@ The connection strings name the satellite's Services inside the Kubernetes clust
 
 ## `kafka_connector` { #satellite-projects-kafka }
 
-Strimzi writes the certificate of the Kafka user `fraud` to the Secret `fraud` in the satellite's namespace.
+Strimzi writes the certificate of the Kafka user to a Secret of the user's name in the satellite's namespace.
 Build a truststore and a keystore from it with `keytool`, of Java 21 like the Hopsworks pods, with the user's password as the store password:
 
 ```bash
-kubectl get secret fraud -n $SAT_NS -o jsonpath='{.data.ca\.crt}' | base64 -d > ca.crt
-kubectl get secret fraud -n $SAT_NS -o jsonpath='{.data.user\.p12}' | base64 -d > user.p12
-STORE_PASSWORD=$(kubectl get secret fraud -n $SAT_NS -o jsonpath='{.data.user\.password}' | base64 -d)
+kubectl get secret $KAFKA_USER -n $SAT_NS -o jsonpath='{.data.ca\.crt}' | base64 -d > ca.crt
+kubectl get secret $KAFKA_USER -n $SAT_NS -o jsonpath='{.data.user\.p12}' | base64 -d > user.p12
+STORE_PASSWORD=$(kubectl get secret $KAFKA_USER -n $SAT_NS -o jsonpath='{.data.user\.password}' | base64 -d)
 awk '/BEGIN CERTIFICATE/{c++; out="cert"c".crt"} {print > out}' ca.crt
 for cert in cert*.crt; do
   keytool -import -trustcacerts -alias "${cert%.crt}" -file "$cert" -keystore truststore.jks \
@@ -50866,14 +51291,14 @@ keytool -importkeystore -srckeystore user.p12 -srcstoretype PKCS12 -srcstorepass
 Upload `truststore.jks` and `keystore.jks` to the project's `Resources` dataset, in the UI or with [`DatasetApi.upload`][hopsworks_common.core.dataset_api.DatasetApi.upload], then create the data source:
 
 ```bash
-curl -sf -o /dev/null -X POST "$HOPSWORKS/project/$PROJECT_ID/featurestores/$FS_ID/storageconnectors" \
+curl -sSf -o /dev/null -X POST "$HOPSWORKS/project/$PROJECT_ID/featurestores/$FS_ID/storageconnectors" \
   -H "$AUTH" -H "Content-Type: application/json" -d @- <<EOF
 {
   "name": "kafka_connector",
   "description": "Kafka of the sat1 satellite",
   "type": "featureStoreKafkaConnectorDTO",
   "storageConnectorType": "KAFKA",
-  "bootstrapServers": "sat1-kafka-bootstrap.$SAT_NS.svc.cluster.local:9092",
+  "bootstrapServers": "$KAFKA_CLUSTER-kafka-bootstrap.$SAT_NS.svc.cluster.local:9092",
   "securityProtocol": "SSL",
   "sslTruststoreLocation": "/Projects/$PROJECT/Resources/truststore.jks",
   "sslTruststorePassword": "$STORE_PASSWORD",
@@ -50887,6 +51312,7 @@ EOF
 
 Strimzi renews the user's certificate and password before the certificate expires.
 After a renewal, build the stores again in an empty directory, because `keytool` adds to existing stores instead of replacing them, then upload them and update the data source with the new password.
+Replacing the uploaded stores needs the `DATASET_VIEW` and `DATASET_DELETE` scopes as well; with only the scopes above, the upload fails with error `110012`, so delete the old stores in `Resources` first.
 
 ## `opensearch_connector` { #satellite-projects-opensearch }
 
@@ -50895,7 +51321,7 @@ It uses the satellite's OpenSearch `admin` account:
 
 ```bash
 OS_PASSWORD=$(kubectl get secret opensearch-users-secrets -n $SAT_NS -o jsonpath='{.data.admin}' | base64 -d)
-curl -sf -o /dev/null -X POST "$HOPSWORKS/project/$PROJECT_ID/featurestores/$FS_ID/storageconnectors" \
+curl -sSf -o /dev/null -X POST "$HOPSWORKS/project/$PROJECT_ID/featurestores/$FS_ID/storageconnectors" \
   -H "$AUTH" -H "Content-Type: application/json" -d @- <<EOF
 {
   "name": "opensearch_connector",
